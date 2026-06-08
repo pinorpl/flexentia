@@ -1,0 +1,107 @@
+server:
+  port: ${DYNAMIC_MODEL_SERVICE_PORT:8082}
+
+spring:
+  application:
+    name: dynamic-model-service
+
+  datasource:
+    url: jdbc:postgresql://${POSTGRES_HOST:localhost}:${POSTGRES_PORT:5432}/${POSTGRES_DB:cms_db}
+    username: ${POSTGRES_USER:cms_user}
+    password: ${POSTGRES_PASSWORD:}
+    driver-class-name: org.postgresql.Driver
+    hikari:
+      maximum-pool-size: 10
+      minimum-idle: 2
+      connection-timeout: 30000
+
+  jpa:
+    hibernate:
+      ddl-auto: validate
+    show-sql: false
+    open-in-view: false
+    properties:
+      hibernate:
+        dialect: org.hibernate.dialect.PostgreSQLDialect
+        default_schema: dynamic_model
+        format_sql: true
+
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+    schemas: dynamic_model
+    baseline-on-migrate: true
+
+  rabbitmq:
+    host: ${RABBITMQ_HOST:localhost}
+    port: ${RABBITMQ_PORT:5672}
+    username: ${RABBITMQ_USER:cms_rabbit}
+    password: ${RABBITMQ_PASSWORD:}
+    virtual-host: ${RABBITMQ_VHOST:cms}
+    listener:
+      simple:
+        # Tras agotar los reintentos, el mensaje se rechaza con requeue=false
+        # y RabbitMQ lo enruta al Dead Letter Exchange configurado en la cola.
+        default-requeue-rejected: false
+        retry:
+          enabled: true
+          max-attempts: 5
+          initial-interval: 2000   # 2 s entre intentos
+          multiplier: 2.0
+          max-interval: 16000      # techo en 16 s
+
+  elasticsearch:
+    uris: http://${ELASTICSEARCH_HOST:localhost}:${ELASTICSEARCH_PORT:9200}
+
+  # JWT resource server: verifica tokens usando la clave pública RSA.
+  # La clave pública es el par de la que usa user-service para firmar.
+  security:
+    oauth2:
+      resourceserver:
+        jwt:
+          public-key-location: ${JWT_PUBLIC_KEY_PATH:classpath:keys/public-dev.pem}
+
+app:
+  rabbitmq:
+    queue:
+      dynamic-updates: dynamic.records.queue
+  elasticsearch:
+    indexing:
+      enabled: true  # false en application-test.yml para desactivar el indexer en tests
+
+springdoc:
+  api-docs:
+    path: /v3/api-docs
+  swagger-ui:
+    path: /swagger-ui.html
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics
+  endpoint:
+    health:
+      show-details: always
+
+logging:
+  level:
+    com.flexentia.dynamicmodel: DEBUG
+    org.springframework.security: INFO
+    org.flywaydb: INFO
+
+---
+# Perfil 'docker': hosts resueltos por nombre de servicio Docker Compose.
+spring:
+  config:
+    activate:
+      on-profile: docker
+
+  datasource:
+    url: jdbc:postgresql://postgres:5432/${POSTGRES_DB:cms_db}
+
+  rabbitmq:
+    host: rabbitmq
+
+  elasticsearch:
+    uris: http://elasticsearch:9200

@@ -1,0 +1,178 @@
+server:
+  port: ${GATEWAY_PORT:8080}
+  # Habilita X-Forwarded-For para que el KeyResolver vea la IP real del cliente
+  # detrás de un proxy/ingress (NGINX en AKS, Azure App Gateway, etc.)
+  forward-headers-strategy: native
+
+spring:
+  application:
+    name: api-gateway
+
+  data:
+    redis:
+      host: ${SPRING_DATA_REDIS_HOST:localhost}
+      port: ${SPRING_DATA_REDIS_PORT:6379}
+      password: ${SPRING_DATA_REDIS_PASSWORD:}
+      # Lettuce reactivo — timeout agresivo para no bloquear el gateway si Redis cae
+      timeout: 500ms
+      lettuce:
+        pool:
+          max-active: 8
+          max-idle: 4
+
+  cloud:
+    gateway:
+      default-filters:
+        - DedupeResponseHeader=Access-Control-Allow-Credentials Access-Control-Allow-Origin
+      globalcors:
+        cors-configurations:
+          '[/**]':
+            allowed-origins: ${ALLOWED_ORIGINS:http://localhost:3000}
+            allowed-methods: GET,POST,PUT,PATCH,DELETE,OPTIONS
+            allowed-headers: "*"
+            allow-credentials: true
+      routes:
+        # ── Rutas de autenticación (públicas, sin JWT) ────────────────────────
+        - id: user-service-auth
+          uri: ${USER_SERVICE_URL:http://localhost:8081}
+          predicates:
+            - Path=/api/v1/auth/**
+          filters:
+            # Rate limiting: 5 req/s sostenidos, burst de 20 por IP.
+            # La clave es la IP del cliente (ipKeyResolver); el bucket vive en Redis.
+            # 429 Too Many Requests si se supera — incluye cabecera Retry-After.
+            - name: RequestRateLimiter
+              args:
+                rate-limiter: "#{@authRateLimiter}"
+                key-resolver: "#{@ipKeyResolver}"
+            - name: CircuitBreaker
+              args:
+                name: user-service
+                fallbackUri: forward:/fallback/503
+
+        # ── Rutas de usuarios (requieren JWT válido) ──────────────────────────
+        - id: user-service-users
+          uri: ${USER_SERVICE_URL:http://localhost:8081}
+          predicates:
+            - Path=/api/v1/users/**
+          filters:
+            - name: CircuitBreaker
+              args:
+                name: user-service
+                fallbackUri: forward:/fallback/503
+
+        # ── Dynamic Model Service ─────────────────────────────────────────────
+        - id: dynamic-model-service
+          uri: ${DYNAMIC_SERVICE_URL:http://localhost:8082}
+          predicates:
+            - Path=/api/v1/dynamic/**
+          filters:
+            - name: CircuitBreaker
+              args:
+                name: dynamic-model-service
+                fallbackUri: forward:/fallback/503
+
+        # ── OpenAPI specs (proxy a cada servicio, sin Circuit Breaker) ─────────
+        # El Gateway sirve su propio Swagger UI; estas rutas proveen los JSON de cada spec.
+        - id: user-service-api-docs
+          uri: ${USER_SERVICE_URL:http://localhost:8081}
+          predicates:
+            - Path=/user-service/v3/api-docs
+          filters:
+            - RewritePath=/user-service/v3/api-docs, /v3/api-docs
+
+        - id: dynamic-service-api-docs
+          uri: ${DYNAMIC_SERVICE_URL:http://localhost:8082}
+          predicates:
+            - Path=/dynamic-service/v3/api-docs
+          filters:
+            - RewritePath=/dynamic-service/v3/api-docs, /v3/api-docs
+
+# ── Resilience4j Circuit Breaker ─────────────────────────────────────────────
+resilience4j:
+  circuitbreaker:
+    configs:
+      default:
+        register-health-indicator: true
+        sliding-window-size: 10
+        minimum-number-of-calls: 5
+        permitted-number-of-calls-in-half-open-state: 3
+        automatic-transition-from-open-to-half-open-enabled: true
+        wait-duration-in-open-state: 5s
+        failure-rate-threshold: 50
+        event-consumer-buffer-size: 10
+    instances:
+      user-service:
+        base-config: default
+      dynamic-model-service:
+        base-config: default
+
+# ── Propiedades de la aplicación ──────────────────────────────────────────────
+app:
+  rate-limit:
+    # Tokens por segundo que se recargan de forma sostenida.
+    replenish-rate: ${RATE_LIMIT_REPLENISH:5}
+    # Máximo de tokens acumulados (pico permitido antes de empezar a recargar).
+    burst-capacity: ${RATE_LIMIT_BURST:20}
+    # Tokens consumidos por cada request (1 = un request, un token).
+    requested-tokens: 1
+
+  jwt:
+    # Clave pública RSA para verificar tokens emitidos por user-service.
+    # Dev: cargada del classpath. Producción → APP_JWT_PUBLIC_KEY (PEM string) o
+    # APP_JWT_PUBLIC_KEY_PATH apuntando a un secreto montado.
+    public-key: ""
+    public-key-path: classpath:keys/public-dev.pem
+    issuer: flexentia
+  gateway:
+    # Rutas que no requieren JWT. Acepta patrones Ant (/** = cualquier segmento).
+    public-paths:
+      - /api/v1/auth/**
+      - /actuator/health
+      - /actuator/info
+      - /fallback/**
+      # Swagger UI y OpenAPI specs — públicas para facilitar el uso de la documentación
+      - /swagger-ui.html
+      - /swagger-ui/**
+      - /v3/api-docs/**
+      - /webjars/**
+      - /user-service/v3/api-docs
+      - /dynamic-service/v3/api-docs
+
+# ── Actuator ──────────────────────────────────────────────────────────────────
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics,gateway
+  endpoint:
+    health:
+      show-details: always
+  health:
+    redis:
+      enabled: true
+
+# ── Documentación OpenAPI (Swagger UI unificado) ──────────────────────────────
+# api-docs DEBE estar habilitado: aunque el Gateway no exponga API propia,
+# springdoc necesita registrar su infraestructura WebFlux (SwaggerWelcomeWebFlux,
+# /v3/api-docs/swagger-config) para que el HTML de la UI pueda cargar.
+# Deshabilitarlo con enabled=false suprime también el router de /swagger-ui.html → 404.
+#
+# Con swagger-ui.urls configurado, el dropdown solo muestra los servicios listados;
+# el endpoint /v3/api-docs del propio Gateway queda en segundo plano (vacío, sin impacto).
+springdoc:
+  swagger-ui:
+    path: /swagger-ui.html
+    # Cada entrada corresponde a un servicio; el Gateway proxia /*/v3/api-docs al downstream.
+    urls:
+      - name: User Service
+        url: /user-service/v3/api-docs
+      - name: Dynamic Model Service
+        url: /dynamic-service/v3/api-docs
+
+# ── Logging ───────────────────────────────────────────────────────────────────
+logging:
+  level:
+    org.springframework.cloud.gateway: INFO
+    org.springframework.security: INFO
+    com.flexentia.gateway: DEBUG

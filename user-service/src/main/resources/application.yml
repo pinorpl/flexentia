@@ -1,0 +1,97 @@
+server:
+  port: ${USER_SERVICE_PORT:8081}
+
+spring:
+  application:
+    name: user-service
+
+  datasource:
+    url: jdbc:postgresql://${POSTGRES_HOST:localhost}:${POSTGRES_PORT:5432}/${POSTGRES_DB:cms_db}
+    username: ${POSTGRES_USER:cms_user}
+    # Default vacío: @ServiceConnection lo sobrescribe en tests; en producción usar JWT_PRIVATE_KEY
+    password: ${POSTGRES_PASSWORD:}
+    driver-class-name: org.postgresql.Driver
+    hikari:
+      maximum-pool-size: 10
+      minimum-idle: 2
+      connection-timeout: 30000
+
+  jpa:
+    hibernate:
+      # validate: Hibernate verifica el schema contra las entidades (Flyway lo gestiona)
+      ddl-auto: validate
+    show-sql: false
+    open-in-view: false
+    properties:
+      hibernate:
+        dialect: org.hibernate.dialect.PostgreSQLDialect
+        default_schema: user_service
+        format_sql: true
+
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+    schemas: user_service
+    baseline-on-migrate: true
+
+  rabbitmq:
+    host: ${RABBITMQ_HOST:localhost}
+    port: ${RABBITMQ_PORT:5672}
+    username: ${RABBITMQ_USER:cms_rabbit}
+    password: ${RABBITMQ_PASSWORD:}
+    virtual-host: ${RABBITMQ_VHOST:cms}
+
+  # JWT resource server: verifica tokens en endpoints protegidos
+  # La clave pública corresponde al par de la clave privada usada para firmar
+  security:
+    oauth2:
+      resourceserver:
+        jwt:
+          public-key-location: ${JWT_PUBLIC_KEY_PATH:classpath:keys/public-dev.pem}
+
+# Propiedades custom del servicio
+app:
+  jwt:
+    # Clave privada RSA para firmar tokens. En producción: exportar JWT_PRIVATE_KEY como PEM string.
+    # En local dev se usa el archivo en classpath:keys/private-dev.pem (NUNCA subir a producción).
+    private-key: ${JWT_PRIVATE_KEY:}
+    private-key-path: ${JWT_PRIVATE_KEY_PATH:classpath:keys/private-dev.pem}
+    expiration-minutes: ${JWT_EXPIRATION_MINUTES:60}
+    issuer: ${JWT_ISSUER:flexentia}
+
+springdoc:
+  api-docs:
+    path: /v3/api-docs
+  swagger-ui:
+    path: /swagger-ui.html
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics
+  endpoint:
+    health:
+      show-details: always
+
+logging:
+  level:
+    com.flexentia.user: DEBUG
+    org.springframework.security: INFO
+    org.flywaydb: INFO
+
+---
+# Perfil 'docker': resuelve hosts por nombre de SERVICIO de Docker Compose (DNS interno).
+# Los nombres de servicio son "postgres" y "rabbitmq" (claves bajo `services:` en docker-compose.yml).
+# Nota: las variables SPRING_DATASOURCE_URL y RABBITMQ_HOST del docker-compose tienen prioridad
+# sobre estos valores; este bloque sirve como fallback explícito y documentación.
+spring:
+  config:
+    activate:
+      on-profile: docker
+
+  datasource:
+    url: jdbc:postgresql://postgres:5432/${POSTGRES_DB:cms_db}
+
+  rabbitmq:
+    host: rabbitmq

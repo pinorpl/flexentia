@@ -1,0 +1,175 @@
+name: CI
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main, develop]
+
+# Cancela ejecuciones previas en la misma rama/PR para ahorrar minutos
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # ─── Build & Test ──────────────────────────────────────────────────────────
+  build-and-test:
+    name: Build & Test (Java 21)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          # SonarCloud necesita historial completo para calcular new/overall code
+          fetch-depth: 0
+
+      - name: Set up JDK 21 (Temurin) with Maven cache
+        uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+          # actions/setup-java gestiona la caché del repositorio local de Maven
+          cache: 'maven'
+
+      # Ejecuta compile + test + verify (incluye JaCoCo si está configurado)
+      - name: Build and verify all modules
+        run: mvn --batch-mode --update-snapshots clean verify
+        env:
+          # Las pruebas de integración con Testcontainers arrancan Docker-in-Docker;
+          # en ubuntu-latest el daemon Docker ya está disponible, no se necesita
+          # configuración adicional.
+          TESTCONTAINERS_RYUK_DISABLED: "true"
+
+      # Sube los reportes JaCoCo como artefacto para revisión manual o descarga
+      - name: Upload JaCoCo coverage reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: jacoco-reports
+          path: |
+            **/target/site/jacoco/
+            **/target/jacoco.exec
+          retention-days: 7
+
+  # ─── SonarCloud ────────────────────────────────────────────────────────────
+  # Solo se ejecuta en push a main/develop (no en PRs) para no consumir el
+  # cupo gratuito de análisis con cada commit de feature branch.
+  #
+  # CONFIGURACIÓN REQUERIDA (Settings → Secrets and variables → Actions):
+  #   SONAR_TOKEN       → token de usuario generado en sonarcloud.io
+  #   SONAR_ORGANIZATION → slug de la organización en SonarCloud (ej. "mi-org")
+  #
+  # Vinculación del repositorio:
+  #   1. Ir a sonarcloud.io → "+" → "Analyze new project"
+  #   2. Seleccionar este repositorio GitHub
+  #   3. Elegir "GitHub Actions" como método de análisis
+  #   4. Copiar el SONAR_TOKEN generado como secreto en GitHub
+  sonarcloud:
+    name: SonarCloud Analysis
+    runs-on: ubuntu-latest
+    needs: build-and-test
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop')
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up JDK 21 (Temurin) with Maven cache
+        uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+          cache: 'maven'
+
+      # Recompila con JaCoCo para que SonarCloud pueda leer la cobertura
+      - name: Build with coverage
+        run: mvn --batch-mode clean verify -DskipTests=false
+        env:
+          TESTCONTAINERS_RYUK_DISABLED: "true"
+
+      - name: SonarCloud Scan
+        run: |
+          mvn --batch-mode sonar:sonar \
+            -Dsonar.projectKey=${{ secrets.SONAR_ORGANIZATION }}_flexentia \
+            -Dsonar.organization=${{ secrets.SONAR_ORGANIZATION }} \
+            -Dsonar.host.url=https://sonarcloud.io \
+            -Dsonar.token=${{ secrets.SONAR_TOKEN }} \
+            -Dsonar.coverage.jacoco.xmlReportPaths=**/target/site/jacoco/jacoco.xml
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+
+  # ─── Build Docker Images ───────────────────────────────────────────────────
+  build-docker-images:
+    name: Build Docker Images
+    runs-on: ubuntu-latest
+    needs: build-and-test
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      # ── Opcional: autenticación en GHCR para publicar imágenes ────────────
+      # Descomentar cuando se quiera publicar imágenes en GitHub Container Registry.
+      # Requiere que el repositorio tenga el permiso packages:write activado.
+      #
+      # - name: Log in to GitHub Container Registry
+      #   uses: docker/login-action@v3
+      #   with:
+      #     registry: ghcr.io
+      #     username: ${{ github.actor }}
+      #     password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up JDK 21 para Maven (genera JARs antes del build Docker)
+        uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+          cache: 'maven'
+
+      # Los Dockerfiles esperan el JAR en target/ → compilar primero
+      - name: Package Java modules (sin tests, ya corrieron en build-and-test)
+        run: mvn --batch-mode clean package -DskipTests
+
+      # Construye todas las imágenes declaradas en docker-compose.yml
+      - name: Build all Docker images via Docker Compose
+        run: docker compose build --no-cache
+
+      # ── Alternativa: build imagen a imagen (más control sobre tags) ────────
+      # - name: Build api-gateway image
+      #   uses: docker/build-push-action@v5
+      #   with:
+      #     context: .
+      #     file: api-gateway/Dockerfile
+      #     push: false   # cambiar a true + añadir tags para publicar
+      #     tags: ghcr.io/${{ github.repository_owner }}/cms-api-gateway:${{ github.sha }}
+      #
+      # - name: Build user-service image
+      #   uses: docker/build-push-action@v5
+      #   with:
+      #     context: .
+      #     file: user-service/Dockerfile
+      #     push: false
+      #     tags: ghcr.io/${{ github.repository_owner }}/cms-user-service:${{ github.sha }}
+      #
+      # - name: Build dynamic-model-service image
+      #   uses: docker/build-push-action@v5
+      #   with:
+      #     context: .
+      #     file: dynamic-model-service/Dockerfile
+      #     push: false
+      #     tags: ghcr.io/${{ github.repository_owner }}/cms-dynamic-model-service:${{ github.sha }}
+      #
+      # - name: Build frontend image
+      #   uses: docker/build-push-action@v5
+      #   with:
+      #     context: ./frontend
+      #     file: frontend/Dockerfile
+      #     push: false
+      #     tags: ghcr.io/${{ github.repository_owner }}/cms-frontend:${{ github.sha }}
